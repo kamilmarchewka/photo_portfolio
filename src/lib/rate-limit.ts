@@ -10,6 +10,8 @@ const MAX_FAILURES = 5;
 export async function clientIp() {
   const h = await headers();
   return (
+    // Set by Netlify itself, so a client cannot forge it (unlike x-real-ip).
+    h.get("x-nf-client-connection-ip") ??
     h.get("x-real-ip") ??
     h.get("x-forwarded-for")?.split(",")[0]?.trim() ??
     "unknown"
