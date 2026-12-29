@@ -21,6 +21,11 @@ const PAIRS: Record<string, Slot[][]> = {
     [{ col: 4, span: 3, offset: 0 }, { col: 8, span: 4, offset: 8 }],
   ],
 };
+// Session pages only: without it, a session of landscapes would become a plain column.
+const LANDSCAPE_PAIRS: Slot[][] = [
+  [{ col: 1, span: 7, offset: 0 }, { col: 9, span: 4, offset: 12 }],
+  [{ col: 2, span: 4, offset: 14 }, { col: 7, span: 6, offset: 0 }],
+];
 const SINGLE: Record<Orientation, Slot[]> = {
   landscape: [
     { col: 4, span: 8, offset: 0 },
@@ -31,7 +36,8 @@ const SINGLE: Record<Orientation, Slot[]> = {
 };
 
 /** Groups photos into rows of one or two, mimicking the prototype's rhythm. */
-export function layoutGallery(orientations: Orientation[]): Cell[][] {
+export function layoutGallery(orientations: Orientation[], pairLandscapes = false): Cell[][] {
+  const pairs = pairLandscapes ? { ...PAIRS, "landscape-landscape": LANDSCAPE_PAIRS } : PAIRS;
   const rows: Cell[][] = [];
   const used: Record<string, number> = {};
   const pick = <T,>(key: string, list: T[]) => list[(used[key] = (used[key] ?? -1) + 1) % list.length];
@@ -41,10 +47,10 @@ export function layoutGallery(orientations: Orientation[]): Cell[][] {
     const a = orientations[i];
     const b = orientations[i + 1];
     const key = b ? `${a}-${b}` : "";
-    // Every third row is a single photo, for rhythm; two landscapes never share a row.
-    const wantSingle = rows.length % 3 === 2 || !b || !PAIRS[key];
+    // Every third row is a single photo, for rhythm; two landscapes share a row only on session pages.
+    const wantSingle = rows.length % 3 === 2 || !b || !pairs[key];
     if (!wantSingle) {
-      const t = pick(key, PAIRS[key]);
+      const t = pick(key, pairs[key]);
       rows.push(t.map((s, k) => ({ index: i + k, ...s })));
       i += 2;
     } else {

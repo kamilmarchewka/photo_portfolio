@@ -1,26 +1,44 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PublicPhoto, SiteSettings } from "@/lib/content";
-import { srcSet, imageUrl } from "@/lib/images";
-import { HERO_LAYOUT, heroWidth, layoutGallery } from "@/lib/gallery-layout";
+import { flushSync } from "react-dom";
+import type { PublicPhoto, SiteContent, SiteSettings } from "@/lib/content";
+import { srcSet } from "@/lib/images";
+import { HERO_LAYOUT } from "@/lib/gallery-layout";
+import { flyPhoto } from "@/lib/photo-flight";
+import { sessionPath, slugFromPath } from "@/lib/sessions";
+import HomeView from "./HomeView";
+import Lightbox from "./Lightbox";
+import { leadSizes, pad, type PhotoActions } from "./Photo";
+import SessionView from "./SessionView";
 
-const pad = (n: number) => String(n).padStart(2, "0");
-const ratio = (p: PublicPhoto) => (p.orientation === "landscape" ? "3 / 2" : "2 / 3");
+type Props = SiteContent & {
+  settings: SiteSettings;
+  /** Session to open first; null on the home page. */
+  initialSlug: string | null;
+};
 
-type Props = { settings: SiteSettings; hero: PublicPhoto[]; gallery: PublicPhoto[] };
+/** A mounted view. Only one is visible; the others wait with their scroll position. */
+type View = { key: string; slug: string | null; lead: string | null };
+const HOME: View = { key: "home", slug: null, lead: null };
+const MAX_VIEWS = 5;
 
-export default function Portfolio({ settings, hero, gallery }: Props) {
-  const all = useMemo(() => [...hero, ...gallery], [hero, gallery]);
-  const rows = useMemo(() => layoutGallery(gallery.map((p) => p.orientation)), [gallery]);
-  const [open, setOpen] = useState<number | null>(null);
+const prefersCalm = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const jumpTo = (top: number) => window.scrollTo({ top, behavior: "instant" });
 
-  // Elements driven by the animation loop.
-  const heroSec = useRef<HTMLElement>(null);
-  const nameEl = useRef<HTMLDivElement>(null);
-  const heroEls = useRef<(HTMLDivElement | null)[]>([]);
-  const revealEls = useRef<(HTMLDivElement | null)[]>([]);
-  const zoomEls = useRef<(HTMLDivElement | null)[]>([]);
+export default function Portfolio({ settings, hero, gallery, sessions, initialSlug }: Props) {
+  const [views, setViews] = useState<View[]>(() => {
+    const s = sessions.find((x) => x.slug === initialSlug);
+    return [s ? sessionViewOf(s.slug, s.photos[0].id) : HOME];
+  });
+  const [active, setActive] = useState(views[0].key);
+  /** Session view whose text has not slid in yet. */
+  const [waiting, setWaiting] = useState<string | null>(null);
+  /** The home intro plays once, not on every return. */
+  const [introDone, setIntroDone] = useState(false);
+  const [lightbox, setLightbox] = useState<{ photos: PublicPhoto[]; index: number } | null>(null);
+
+  const root = useRef<HTMLDivElement>(null);
   const hud = useRef<HTMLDivElement>(null);
   const prog = useRef<HTMLDivElement>(null);
   const ring = useRef<HTMLDivElement>(null);
@@ -28,35 +46,232 @@ export default function Portfolio({ settings, hero, gallery }: Props) {
   const label = useRef<HTMLSpanElement>(null);
   const state = useRef({ hover: false, down: false, dark: false });
 
-  const setHover = useCallback((on: boolean, small = false) => {
+  const current = views.find((v) => v.key === active) ?? views[0];
+
+  /** Photos of a session with the clicked one first. */
+  const ordered = useCallback(
+    (v: View) => {
+      const photos = sessions.find((s) => s.slug === v.slug)?.photos ?? [];
+      const lead = photos.find((p) => p.id === v.lead);
+      return lead ? [lead, ...photos.filter((p) => p !== lead)] : photos;
+    },
+    [sessions],
+  );
+
+  const setHover = useCallback((text: string | null, small = false) => {
+    const on = text !== null;
+    const big = on && !small;
     state.current.hover = on;
     const r = ring.current;
     if (r) {
       const s = on ? (small ? 64 : 104) : 44;
       r.style.width = r.style.height = s + "px";
       r.style.margin = `${-s / 2}px 0 0 ${-s / 2}px`;
-      r.style.backgroundColor = on && !small ? "var(--acc)" : "transparent";
-      r.style.borderColor = on && !small ? "var(--acc)" : state.current.dark ? "#EFEFEC" : "#111111";
+      r.style.backgroundColor = big ? "var(--acc)" : "transparent";
+      r.style.borderColor = big ? "var(--acc)" : state.current.dark ? "#EFEFEC" : "#111111";
     }
-    if (label.current) label.current.style.opacity = on && !small ? "1" : "0";
-    if (dot.current) dot.current.style.opacity = on && !small ? "0" : "1";
+    if (label.current) {
+      label.current.style.opacity = big ? "1" : "0";
+      if (big) label.current.textContent = text;
+    }
+    // The dot would cover the icon of a small button.
+    if (dot.current) dot.current.style.opacity = on ? "0" : "1";
   }, []);
+  const btnHoverProps = useMemo(
+    () => ({ onMouseEnter: () => setHover("", true), onMouseLeave: () => setHover(null) }),
+    [setHover],
+  );
 
-  const hoverProps = { onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false) };
-  const btnHoverProps = { onMouseEnter: () => setHover(true, true), onMouseLeave: () => setHover(false) };
+  /* ---------- Navigation between views ---------- */
 
-  // Main animation loop: cursor, hero parallax, scroll effects, reveal, HUD.
+  const nav = useRef({
+    busy: false,
+    /** Views visited in this document, for telling "back" from "forward". */
+    trail: [current.slug],
+    /** Scroll position and last clicked photo, kept even after a view is unmounted. */
+    tops: new Map<string, number>(),
+    leads: new Map<string, string>(),
+  });
+  const viewsRef = useRef({ views, active });
   useEffect(() => {
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    viewsRef.current = { views, active };
+  }, [views, active]);
+  /** Applies the scroll effects at once after a jump; set by the animation loop below. */
+  const settle = useRef<(view: HTMLElement) => void>(() => {});
+
+  const go = useCallback(
+    async (slug: string | null, back: boolean, clicked?: HTMLElement) => {
+      const { views: mounted, active: oldKey } = viewsRef.current;
+      const container = root.current;
+      if (!container) return;
+      const session = sessions.find((s) => s.slug === slug);
+      const lead = session
+        ? (session.photos.find((p) => p.id === nav.current.leads.get(session.slug)) ?? session.photos[0]).id
+        : null;
+      const next = session && lead ? sessionViewOf(session.slug, lead) : HOME;
+      const old = mounted.find((v) => v.key === oldKey);
+      if (!old || next.key === oldKey) return;
+
+      nav.current.busy = true;
+      const byKeyboard = !!document.activeElement?.matches(":focus-visible");
+      nav.current.tops.set(oldKey, window.scrollY);
+      // From here on we restore scroll ourselves, otherwise the browser jumps before the photo flies.
+      window.history.scrollRestoration = "manual";
+      setHover(null);
+
+      flushSync(() => {
+        setLightbox(null);
+        setIntroDone(true);
+        setWaiting(back ? null : next.key);
+        setViews((list) => {
+          const rest = list.filter((v) => v.key !== next.key && (v.key === oldKey || v.slug !== next.slug));
+          const keep = rest.filter((v, i) => v.key === oldKey || i >= rest.length - (MAX_VIEWS - 1));
+          return [...keep, list.find((v) => v.key === next.key) ?? next];
+        });
+      });
+
+      const el = (key: string) => container.querySelector<HTMLElement>(`[data-view="${CSS.escape(key)}"]`)!;
+      const oldEl = el(oldKey);
+      const newEl = el(next.key);
+      let top = back ? (nav.current.tops.get(next.key) ?? 0) : 0;
+      const oldTop = window.scrollY;
+
+      const reveal = (show: HTMLElement, hide: HTMLElement, y: number) => {
+        hide.hidden = true;
+        show.hidden = false;
+        jumpTo(y);
+        settle.current(show);
+      };
+      const swap = () => {
+        flushSync(() => setActive(next.key));
+        reveal(newEl, oldEl, top);
+        document.title = session ? `${session.title} · ${settings.name}` : `${settings.name} · Fotografia`;
+        if (!back) window.setTimeout(() => setWaiting(null), 300);
+      };
+
+      // The photo both views share: the one being left on the way back, the one being opened otherwise.
+      const id = back && old.lead ? old.lead : next.lead;
+      const find = (view: HTMLElement) =>
+        id ? view.querySelector<HTMLElement>(`[data-photo="${CSS.escape(id)}"]`) : null;
+      const from = clicked ?? find(oldEl);
+
+      try {
+        const flown =
+          !!from &&
+          !prefersCalm() &&
+          (await flyPhoto({
+            root: container,
+            back,
+            from,
+            showNew: () => {
+              reveal(newEl, oldEl, top);
+              const to = find(newEl);
+              if (!to) return null;
+              // Returning to a photo that is off screen (e.g. a shared link): bring it to the middle.
+              const r = to.getBoundingClientRect();
+              if (back && (r.bottom < 40 || r.top > window.innerHeight - 40)) {
+                top = Math.max(0, window.scrollY + r.top - (window.innerHeight - r.height) / 2);
+                reveal(newEl, oldEl, top);
+              }
+              return to;
+            },
+            showOld: () => reveal(oldEl, newEl, oldTop),
+            swap,
+          }));
+        if (!flown) swap();
+      } finally {
+        nav.current.busy = false;
+      }
+      (find(newEl) ?? newEl.querySelector<HTMLElement>("a, button"))?.focus({
+        preventScroll: true,
+        // Show the outline only to people who navigate with the keyboard.
+        focusVisible: byKeyboard,
+      } as FocusOptions);
+    },
+    [sessions, setHover, settings.name],
+  );
+
+  /** Shows the view that matches the address bar. */
+  const syncToUrl = useCallback(async () => {
+    const n = nav.current;
+    if (n.busy) return;
+    for (;;) {
+      const slug = slugFromPath(window.location.pathname);
+      if (slug === undefined || slug === n.trail.at(-1)) return;
+      if (slug !== null && !sessions.some((s) => s.slug === slug)) return window.location.reload();
+      const back = slug === null || n.trail.at(-2) === slug;
+      if (n.trail.at(-2) === slug) n.trail.pop();
+      else n.trail.push(slug);
+      await go(slug, back);
+    }
+  }, [go, sessions]);
+
+  const navigate = useCallback(
+    async (slug: string | null, clicked?: HTMLElement) => {
+      const n = nav.current;
+      if (n.busy || n.trail.at(-1) === slug) return;
+      // Going up to the page we came from is a real "back", so the history does not pile up.
+      if (slug === null && n.trail.at(-2) === null) return window.history.back();
+      n.trail.push(slug);
+      window.history.pushState(null, "", slug === null ? "/" : sessionPath(slug));
+      await go(slug, slug === null, clicked);
+      await syncToUrl();
+    },
+    [go, syncToUrl],
+  );
+
+  useEffect(() => {
+    const onPop = () => void syncToUrl();
+    // Let the browser restore scroll after a reload.
+    const onHide = () => (window.history.scrollRestoration = "auto");
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("pagehide", onHide);
+    };
+  }, [syncToUrl]);
+
+  const closeLightbox = useCallback(() => {
+    state.current.dark = false;
+    setHover(null);
+    setLightbox(null);
+  }, [setHover]);
+
+  const actionsFor = (v: View): PhotoActions => ({
+    hover: setHover,
+    openSession: (photo, from) => {
+      if (!photo.session || nav.current.busy) return;
+      nav.current.leads.set(photo.session, photo.id);
+      void navigate(photo.session, from);
+    },
+    openLightbox: (photo) => {
+      if (nav.current.busy) return;
+      const photos = v.slug === null ? [...hero, ...gallery] : ordered(v);
+      state.current.dark = true;
+      setHover(null);
+      setLightbox({ photos, index: photos.findIndex((p) => p.id === photo.id) });
+    },
+    preload: (photo) => {
+      const img = new Image();
+      img.sizes = leadSizes(photo);
+      img.srcset = srcSet(photo);
+    },
+  });
+
+  /* ---------- Animation loop: cursor, hero parallax, scroll effects, reveal, HUD ---------- */
+
+  useEffect(() => {
+    const reduce = prefersCalm();
     const m = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
     const r = { ...m };
     const p = { x: 0, y: 0 };
     let sy = window.scrollY;
     let vel = 0;
     let raf = 0;
+    let shown: HTMLElement | null = null;
+    let parts = partsOf(null);
     const t0 = performance.now();
-    const heroCount = hero.length;
-    const total = all.length;
 
     const onMove = (e: MouseEvent) => {
       m.x = e.clientX;
@@ -68,14 +283,14 @@ export default function Portfolio({ settings, hero, gallery }: Props) {
     window.addEventListener("mousedown", onDown);
     window.addEventListener("mouseup", onUp);
 
-    const tick = (now: number) => {
-      const dx = m.x - r.x;
-      const dy = m.y - r.y;
-      r.x += dx * 0.15;
-      r.y += dy * 0.15;
+    const scrollEffects = (view: HTMLElement) => {
+      if (view !== shown) {
+        shown = view;
+        parts = partsOf(view);
+      }
       const W = window.innerWidth;
       const H = window.innerHeight;
-      const t = (now - t0) / 1000;
+      const t = (performance.now() - t0) / 1000;
       const y = window.scrollY;
       vel += (y - sy - vel) * 0.18;
       sy = y;
@@ -85,19 +300,17 @@ export default function Portfolio({ settings, hero, gallery }: Props) {
         p.y += ((m.y - H / 2) / H - p.y) * 0.06;
       }
       const skew = reduce ? 0 : Math.max(-5, Math.min(5, vel * 0.12));
-      const hh = heroSec.current?.offsetHeight ?? H;
-      const sc = Math.min(Math.max(y / hh, 0), 1);
+      const sc = Math.min(Math.max(y / (parts.opening?.offsetHeight || H), 0), 1);
       const se = reduce ? 0 : sc * sc * (3 - 2 * sc);
 
-      if (nameEl.current) {
-        nameEl.current.style.transform = `translate(-50%, -50%) scale(${(1 + se * 0.9).toFixed(3)})`;
-        nameEl.current.style.opacity = Math.max(0, 1 - se * 1.6).toFixed(3);
+      if (parts.name) {
+        parts.name.style.transform = `translate(-50%, -50%) scale(${(1 + se * 0.9).toFixed(3)})`;
+        parts.name.style.opacity = Math.max(0, 1 - se * 1.6).toFixed(3);
       }
       const docH = document.documentElement.scrollHeight - H;
       if (prog.current) prog.current.style.transform = `scaleY(${(docH > 0 ? y / docH : 0).toFixed(4)})`;
 
-      heroEls.current.forEach((el, i) => {
-        if (!el) return;
+      parts.hero.forEach((el, i) => {
         const slot = HERO_LAYOUT[i];
         const d = slot.d;
         const ox = (slot.x - 50) / 50;
@@ -110,34 +323,48 @@ export default function Portfolio({ settings, hero, gallery }: Props) {
 
       let best = -1;
       let bd = 1e9;
-      revealEls.current.forEach((w, i) => {
-        const z = zoomEls.current[i];
-        if (!w || !z) return;
-        const b = w.getBoundingClientRect();
+      parts.reveal.forEach(({ mask, zoom }, i) => {
+        const b = mask.getBoundingClientRect();
         if (b.bottom < -100 || b.top > H + 100) return;
         const q = Math.min(Math.max((H - b.top) / (H * 0.75), 0), 1);
         const e = reduce ? 1 : 1 - Math.pow(1 - q, 3);
         const ins = ((1 - e) * 22).toFixed(2);
-        w.style.clipPath = `inset(${ins}% ${ins}% ${ins}% ${ins}%)`;
+        mask.style.clipPath = `inset(${ins}% ${ins}% ${ins}% ${ins}%)`;
         const cy = b.top + b.height / 2;
         if (Math.abs(cy - H / 2) < bd) {
           bd = Math.abs(cy - H / 2);
           best = i;
         }
         const par = reduce ? 0 : (cy - H / 2) * -0.06;
-        z.style.transform = `translateY(${par.toFixed(1)}px) skewY(${skew.toFixed(2)}deg) scale(${(1.12 - e * 0.04).toFixed(3)})`;
+        zoom.style.transform = `translateY(${par.toFixed(1)}px) skewY(${skew.toFixed(2)}deg) scale(${(1.12 - e * 0.04).toFixed(3)})`;
       });
 
       if (hud.current) {
         hud.current.style.opacity = sc > 0.6 && best >= 0 ? "1" : "0";
         if (best >= 0) {
-          const txt = `KADR ${pad(heroCount + best + 1)} / ${pad(total)}`;
+          const before = Number(view.dataset.before);
+          const txt = `KADR ${pad(before + best + 1)} / ${pad(before + parts.reveal.length)}`;
           if (hud.current.textContent !== txt) hud.current.textContent = txt;
         }
       }
+    };
+    settle.current = (view) => {
+      // A jump is not a scroll: without this the photos would skew.
+      sy = window.scrollY;
+      vel = 0;
+      scrollEffects(view);
+    };
 
+    const tick = () => {
+      const view = root.current?.querySelector<HTMLElement>(":scope > .view:not([hidden])");
+      if (view) scrollEffects(view);
+
+      const dx = m.x - r.x;
+      const dy = m.y - r.y;
+      r.x += dx * 0.15;
+      r.y += dy * 0.15;
       const speed = Math.min(Math.hypot(dx, dy), 120) / 120;
-      // No rotation while hovering a photo, so the "Zobacz" label stays level.
+      // No rotation while hovering a photo, so the label stays level.
       const ang = state.current.hover ? 0 : (Math.atan2(dy, dx) * 180) / Math.PI;
       const st = state.current.hover ? 0 : speed;
       const k = state.current.down ? 0.75 : 1;
@@ -153,133 +380,68 @@ export default function Portfolio({ settings, hero, gallery }: Props) {
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [hero.length, all.length]);
+  }, []);
 
-  const openAt = (i: number) => {
-    state.current.dark = true;
-    setHover(false);
-    setOpen(i);
+  const goHome = (e: React.MouseEvent) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    void navigate(null);
   };
-  const close = useCallback(() => {
-    state.current.dark = false;
-    setHover(false);
-    setOpen(null);
-  }, [setHover]);
 
   return (
-    <div className="pf">
+    <div className="pf" ref={root}>
       <header className="pf-top">
-        <a href="#top">{settings.name}</a>
-        <a href="#kontakt">Kontakt</a>
-      </header>
-
-      <section id="top" ref={heroSec} className="pf-hero">
-        <div className="rise pf-hero-photos">
-          {hero.slice(0, HERO_LAYOUT.length).map((photo, i) => {
-            const slot = HERO_LAYOUT[i];
-            const w = heroWidth(slot, photo.orientation);
-            return (
-              <div
-                key={photo.id}
-                ref={(el) => {
-                  heroEls.current[i] = el;
-                }}
-                className="pf-hero-item"
-                style={{ left: `${slot.x}%`, top: `${slot.y}%`, width: `max(96px, ${w.toFixed(1)}vw)` }}
-              >
-                <button
-                  type="button"
-                  className="ph"
-                  aria-label={`Otwórz kadr ${pad(i + 1)}${photo.title ? `: ${photo.title}` : ""}`}
-                  onClick={() => openAt(i)}
-                  style={{ transform: `rotate(${slot.r}deg)` }}
-                  {...hoverProps}
-                >
-                  <Img photo={photo} sizes={`max(96px, ${w.toFixed(1)}vw)`} eager />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-        <div ref={nameEl} className="pf-name">
-          <h1>{settings.name}</h1>
-          {settings.tagline && <span className="mono">{settings.tagline}</span>}
-        </div>
-        <span className="mono pf-hint hide-sm">Poruszaj kursorem</span>
-        <span className="mono pf-hint pf-hint-r">Przewiń ↓</span>
-      </section>
-
-      <section id="galeria" className="pf-gallery" aria-label="Galeria">
-        {gallery.length === 0 && hero.length === 0 && <p className="mono pf-empty">Zdjęcia pojawią się wkrótce.</p>}
-        {rows.map((row, ri) => (
-          <div className="grow" key={ri}>
-            {row.map((cell) => {
-              const photo = gallery[cell.index];
-              const n = hero.length + cell.index + 1;
-              const ref = cell.index;
-              return (
-                <figure
-                  key={photo.id}
-                  className="gi"
-                  style={{ gridColumn: `${cell.col} / span ${cell.span}`, marginTop: `${cell.offset}vw` }}
-                >
-                  <div
-                    className="rv"
-                    ref={(el) => {
-                      revealEls.current[ref] = el;
-                    }}
-                  >
-                    <div
-                      className="zm"
-                      ref={(el) => {
-                        zoomEls.current[ref] = el;
-                      }}
-                    >
-                      <button
-                        type="button"
-                        className="ph"
-                        aria-label={`Otwórz kadr ${pad(n)}${photo.title ? `: ${photo.title}` : ""}`}
-                        onClick={() => openAt(n - 1)}
-                        {...hoverProps}
-                      >
-                        <Img photo={photo} sizes={`(max-width: 760px) 100vw, ${Math.round((cell.span / 12) * 100)}vw`} />
-                      </button>
-                    </div>
-                  </div>
-                  <figcaption className="mono pf-cap">
-                    <span>
-                      {pad(n)}
-                      {photo.title ? ` — ${photo.title}` : ""}
-                    </span>
-                    <span>{photo.year}</span>
-                  </figcaption>
-                </figure>
-              );
-            })}
-          </div>
-        ))}
-      </section>
-
-      <footer id="kontakt" className="pf-foot">
-        {settings.email && (
-          <a className="pf-mail" href={`mailto:${settings.email}`}>
-            {settings.email}
+        {current.slug === null ? (
+          <a href="#top">{settings.name}</a>
+        ) : (
+          // eslint-disable-next-line @next/next/no-html-link-for-pages -- navigate() animates the switch
+          <a href="/" onClick={goHome}>
+            {settings.name}
           </a>
         )}
-        <div className="mono pf-foot-row">
-          {settings.instagram ? (
-            <a href={settings.instagram} target="_blank" rel="noreferrer">
-              Instagram ↗
-            </a>
-          ) : (
-            <span />
-          )}
-          <span>© {new Date().getFullYear()}</span>
-        </div>
-      </footer>
+      </header>
+      {current.slug === null ? (
+        <a href="#kontakt" className="pill corner" {...btnHoverProps}>
+          Kontakt
+        </a>
+      ) : (
+        // eslint-disable-next-line @next/next/no-html-link-for-pages -- navigate() animates the switch
+        <a href="/" className="pill corner" onClick={goHome} {...btnHoverProps}>
+          ← Galeria
+        </a>
+      )}
 
-      {open !== null && all.length > 0 && (
-        <Lightbox photos={all} index={open} onIndex={setOpen} onClose={close} btnHoverProps={btnHoverProps} />
+      {views.map((v) => {
+        const actions = actionsFor(v);
+        const i = sessions.findIndex((s) => s.slug === v.slug);
+        const next = sessions.length > 1 ? sessions[(i + 1) % sessions.length] : null;
+        return (
+          <main
+            key={v.key}
+            className="view"
+            data-view={v.key}
+            data-before={v.slug === null ? hero.length : 1}
+            data-intro={introDone ? "done" : undefined}
+            data-wait={waiting === v.key ? "" : undefined}
+            hidden={v.key !== active}
+          >
+            {v.slug === null ? (
+              <HomeView settings={settings} hero={hero} gallery={gallery} sessions={sessions} actions={actions} />
+            ) : (
+              <SessionView session={sessions[i]} photos={ordered(v)} next={next} actions={actions} />
+            )}
+          </main>
+        );
+      })}
+
+      {lightbox && (
+        <Lightbox
+          photos={lightbox.photos}
+          start={lightbox.index}
+          heading={(p) => sessions.find((s) => s.slug === p.session)?.title ?? settings.name}
+          onClose={closeLightbox}
+          btnHoverProps={btnHoverProps}
+        />
       )}
 
       <div aria-hidden="true" className="pf-prog hide-sm">
@@ -296,152 +458,17 @@ export default function Portfolio({ settings, hero, gallery }: Props) {
   );
 }
 
-function Img({ photo, sizes, eager }: { photo: PublicPhoto; sizes: string; eager?: boolean }) {
-  return (
-    <span className="ph-frame" style={{ aspectRatio: ratio(photo) }}>
-      {/* eslint-disable-next-line @next/next/no-img-element -- images are pre-sized in R2, no Vercel optimization needed */}
-      <img
-        src={imageUrl(photo, photo.widths[Math.min(1, photo.widths.length - 1)])}
-        srcSet={srcSet(photo)}
-        sizes={sizes}
-        width={photo.width}
-        height={photo.height}
-        alt={photo.alt || photo.title}
-        loading={eager ? "eager" : "lazy"}
-        decoding="async"
-        draggable={false}
-      />
-    </span>
-  );
+function sessionViewOf(slug: string, lead: string): View {
+  return { key: `${slug}:${lead}`, slug, lead };
 }
 
-type HoverProps = { onMouseEnter: () => void; onMouseLeave: () => void };
-
-function Lightbox({
-  photos,
-  index,
-  onIndex,
-  onClose,
-  btnHoverProps,
-}: {
-  photos: PublicPhoto[];
-  index: number;
-  onIndex: (i: number) => void;
-  onClose: () => void;
-  btnHoverProps: HoverProps;
-}) {
-  const n = photos.length;
-  const stage = useRef<HTMLDivElement>(null);
-  const closeBtn = useRef<HTMLButtonElement>(null);
-  const step = useCallback((d: number) => onIndex((index + d + n) % n), [index, n, onIndex]);
-
-  // Scroll lock and focus: once per opening.
-  useEffect(() => {
-    const prevFocus = document.activeElement as HTMLElement | null;
-    closeBtn.current?.focus();
-    const overflow = document.documentElement.style.overflow;
-    document.documentElement.style.overflow = "hidden";
-    return () => {
-      document.documentElement.style.overflow = overflow;
-      prevFocus?.focus?.();
-    };
-  }, []);
-
-  // Keyboard: arrows and Escape.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-      else if (e.key === "ArrowRight") step(1);
-      else if (e.key === "ArrowLeft") step(-1);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, step]);
-
-  // Wheel / trackpad: one photo per gesture (650 ms throttle).
-  const lastWheel = useRef(0);
-  useEffect(() => {
-    const el = stage.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      const now = Date.now();
-      if (Math.abs(d) < 12 || now - lastWheel.current < 650) return;
-      lastWheel.current = now;
-      step(d > 0 ? 1 : -1);
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, [step]);
-
-  const touchX = useRef(0);
-  const current = photos[index];
-
-  return (
-    <div className="lb" role="dialog" aria-modal="true" aria-label="Podgląd zdjęć">
-      <div className="lb-top">
-        <span className="lb-title">{current.title || "Galeria"}</span>
-        <span className="mono lb-count" aria-live="polite">
-          {pad(index + 1)} / {pad(n)}
-        </span>
-        <button ref={closeBtn} type="button" className="btn btn-light" onClick={onClose} {...btnHoverProps}>
-          Zamknij
-        </button>
-      </div>
-      <div
-        ref={stage}
-        className="lb-stage"
-        onTouchStart={(e) => (touchX.current = e.touches[0].clientX)}
-        onTouchEnd={(e) => {
-          const dx = e.changedTouches[0].clientX - touchX.current;
-          if (Math.abs(dx) > 40) step(dx < 0 ? 1 : -1);
-        }}
-      >
-        <div className="lb-track" style={{ transform: `translateX(${-index * 100}%)` }}>
-          {photos.map((p, k) => (
-            <div className="lb-slide" key={p.id} aria-hidden={k !== index}>
-              {Math.abs(k - index) <= 1 && (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={imageUrl(p, p.widths[p.widths.length - 1])}
-                  srcSet={srcSet(p)}
-                  sizes="100vw"
-                  alt={p.alt || p.title}
-                  className={p.orientation === "landscape" ? "lb-l" : "lb-p"}
-                  draggable={false}
-                />
-              )}
-            </div>
-          ))}
-        </div>
-        <button type="button" className="lbarr lbarr-l" aria-label="Poprzednie zdjęcie" onClick={() => step(-1)} {...btnHoverProps}>
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-            <path d="M16 10H4M9 5l-5 5 5 5" />
-          </svg>
-        </button>
-        <button type="button" className="lbarr lbarr-r" aria-label="Następne zdjęcie" onClick={() => step(1)} {...btnHoverProps}>
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-            <path d="M4 10h12M11 5l5 5-5 5" />
-          </svg>
-        </button>
-      </div>
-      <div className="lb-thumbs">
-        {photos.map((p, k) => (
-          <button
-            key={p.id}
-            type="button"
-            className="thumb"
-            aria-label={`Zdjęcie ${pad(k + 1)}`}
-            aria-current={k === index}
-            onClick={() => onIndex(k)}
-            {...btnHoverProps}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={imageUrl(p, p.widths[0])} alt="" loading="lazy" style={{ aspectRatio: ratio(p) }} />
-          </button>
-        ))}
-      </div>
-    </div>
-  );
+/** Elements of a view driven by the animation loop. */
+function partsOf(view: HTMLElement | null) {
+  const all = (q: string) => [...(view?.querySelectorAll<HTMLElement>(q) ?? [])];
+  return {
+    opening: view?.querySelector<HTMLElement>(".pf-hero, .ses-open") ?? null,
+    name: view?.querySelector<HTMLElement>(".pf-name") ?? null,
+    hero: all(".pf-hero-item"),
+    reveal: all(".rv").map((mask) => ({ mask, zoom: mask.firstElementChild as HTMLElement })),
+  };
 }

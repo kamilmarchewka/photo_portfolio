@@ -1,7 +1,8 @@
 import "server-only";
-import { asc, inArray } from "drizzle-orm";
+import { asc, inArray, isNotNull, or } from "drizzle-orm";
 import { getDb } from "@/db";
-import { photos, settings, type Photo } from "@/db/schema";
+import { MIN_SESSION_PHOTOS } from "@/lib/sessions";
+import { photos, sessions, settings, type Photo } from "@/db/schema";
 
 export type SiteSettings = {
   name: string;
@@ -33,23 +34,57 @@ export async function getSiteSettings(): Promise<SiteSettings> {
 export type PublicPhoto = Pick<
   Photo,
   "id" | "widths" | "ext" | "width" | "height" | "orientation" | "title" | "year" | "alt"
->;
+> & {
+  /** Slug of the session this photo opens; null means it opens the lightbox. */
+  session: string | null;
+};
 
-function toPublic(p: Photo): PublicPhoto {
+export type PublicSession = {
+  slug: string;
+  title: string;
+  year: string;
+  description: string;
+  photos: PublicPhoto[];
+};
+
+export type SiteContent = { hero: PublicPhoto[]; gallery: PublicPhoto[]; sessions: PublicSession[] };
+
+function toPublic(p: Photo, session: string | null): PublicPhoto {
   const { id, widths, ext, width, height, orientation, title, year, alt } = p;
-  return { id, widths, ext, width, height, orientation, title, year, alt };
+  return { id, widths, ext, width, height, orientation, title, year, alt, session };
 }
 
-export async function getPublishedPhotos() {
+/** Everything the public site shows. A session with fewer than two photos is still a draft. */
+export async function getSiteContent(): Promise<SiteContent> {
   const d = getDb();
-  if (!d) return { hero: [] as PublicPhoto[], gallery: [] as PublicPhoto[] };
-  const rows = await d
-    .select()
-    .from(photos)
-    .where(inArray(photos.placement, ["hero", "gallery"]))
-    .orderBy(asc(photos.position), asc(photos.createdAt));
+  if (!d) return { hero: [], gallery: [], sessions: [] };
+  const [rows, sessionRows] = await Promise.all([
+    d
+      .select()
+      .from(photos)
+      .where(or(inArray(photos.placement, ["hero", "gallery"]), isNotNull(photos.sessionId)))
+      .orderBy(asc(photos.position), asc(photos.createdAt)),
+    d.select().from(sessions).orderBy(asc(sessions.position), asc(sessions.createdAt)),
+  ]);
+
+  const published = sessionRows
+    .map((s) => ({
+      ...s,
+      rows: rows.filter((p) => p.sessionId === s.id).sort((a, b) => a.sessionPosition - b.sessionPosition),
+    }))
+    .filter((s) => s.rows.length >= MIN_SESSION_PHOTOS);
+  const slugs = new Map(published.map((s) => [s.id, s.slug]));
+  const pub = (p: Photo) => toPublic(p, (p.sessionId && slugs.get(p.sessionId)) || null);
+
   return {
-    hero: rows.filter((p) => p.placement === "hero").map(toPublic),
-    gallery: rows.filter((p) => p.placement === "gallery").map(toPublic),
+    hero: rows.filter((p) => p.placement === "hero").map(pub),
+    gallery: rows.filter((p) => p.placement === "gallery").map(pub),
+    sessions: published.map((s) => ({
+      slug: s.slug,
+      title: s.title,
+      year: s.year,
+      description: s.description,
+      photos: s.rows.map(pub),
+    })),
   };
 }

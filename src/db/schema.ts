@@ -12,6 +12,18 @@ import {
 export type Placement = "hero" | "gallery" | "hidden";
 export type Orientation = "portrait" | "landscape";
 
+/** A photo session with its own public page (/sesja/<slug>). */
+export const sessions = pgTable("sessions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  /** Set once from the title, so shared links keep working after a rename. */
+  slug: text("slug").notNull().unique(),
+  title: text("title").notNull(),
+  year: text("year").notNull().default(""),
+  description: text("description").notNull().default(""),
+  position: integer("position").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const photos = pgTable(
   "photos",
   {
@@ -29,9 +41,15 @@ export const photos = pgTable(
     alt: text("alt").notNull().default(""),
     camera: text("camera").notNull().default(""),
     lens: text("lens").notNull().default(""),
+    /** Session the photo belongs to and, on the home page, links to. */
+    sessionId: uuid("session_id").references(() => sessions.id, { onDelete: "set null" }),
+    sessionPosition: integer("session_position").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("photos_placement_position_idx").on(t.placement, t.position)],
+  (t) => [
+    index("photos_placement_position_idx").on(t.placement, t.position),
+    index("photos_session_idx").on(t.sessionId, t.sessionPosition),
+  ],
 );
 
 export const settings = pgTable("settings", {
@@ -51,3 +69,4 @@ export const loginAttempts = pgTable(
 );
 
 export type Photo = typeof photos.$inferSelect;
+export type Session = typeof sessions.$inferSelect;

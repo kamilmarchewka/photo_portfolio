@@ -1,20 +1,30 @@
 "use server";
 
 import { randomUUID } from "node:crypto";
-import { eq, max, sql } from "drizzle-orm";
+import { and, count, eq, max, notInArray, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
-import { photos, settings } from "@/db/schema";
+import { photos, sessions, settings } from "@/db/schema";
 import { requireAdmin } from "@/lib/dal";
 import { presignPut, objectExists, deleteObjects, photoKey } from "@/lib/r2";
 import { HERO_SLOTS, MAX_VARIANT_BYTES } from "@/lib/images";
 import { SETTING_KEYS } from "@/lib/content";
+import { slugify } from "@/lib/sessions";
 
 const CONTENT_TYPES = { webp: "image/webp", jpg: "image/jpeg" } as const;
 const ext = z.enum(["webp", "jpg"]);
 const dim = z.number().int().min(1).max(20000);
 const short = z.string().trim().max(200);
+const uuid = z.string().uuid();
+
+/** Every public page carries the photos and the sessions, so all of them are rebuilt together. */
+function refreshSite() {
+  revalidatePath("/");
+  revalidatePath("/sesja/[slug]", "page");
+  revalidatePath("/admin");
+  revalidatePath("/admin/sesje");
+}
 
 const createSchema = z.object({
   ext,
@@ -50,6 +60,8 @@ const finalizeSchema = z.object({
   year: z.string().trim().max(20),
   camera: short,
   lens: short,
+  placement: z.enum(["hero", "gallery", "hidden"]),
+  sessionId: uuid.nullable(),
 });
 
 /** Step 2: after the browser uploaded the files, store the photo. */
@@ -61,10 +73,19 @@ export async function finalizeUpload(input: z.input<typeof finalizeSchema>) {
   if (present.includes(false)) throw new Error("Nie wszystkie pliki dotarły do magazynu zdjęć.");
 
   const d = db();
-  const [row] = await d
-    .select({ m: max(photos.position) })
-    .from(photos)
-    .where(eq(photos.placement, "gallery"));
+  const [[last], [lastInSession]] = await Promise.all([
+    d
+      .select({ m: max(photos.position), n: count() })
+      .from(photos)
+      .where(eq(photos.placement, data.placement)),
+    data.sessionId
+      ? d.select({ m: max(photos.sessionPosition) }).from(photos).where(eq(photos.sessionId, data.sessionId))
+      : [],
+  ]);
+  if (data.placement === "hero" && last.n >= HERO_SLOTS) {
+    await deleteObjects(widths.map((w) => photoKey(data.id, w, data.ext)));
+    return { error: `Na starcie mieści się ${HERO_SLOTS} zdjęć.` };
+  }
   await d.insert(photos).values({
     id: data.id,
     ext: data.ext,
@@ -72,15 +93,16 @@ export async function finalizeUpload(input: z.input<typeof finalizeSchema>) {
     width: data.width,
     height: data.height,
     orientation: data.width >= data.height ? "landscape" : "portrait",
-    placement: "gallery",
-    position: (row?.m ?? -1) + 1,
+    placement: data.placement,
+    position: (last.m ?? -1) + 1,
+    sessionId: data.sessionId,
+    sessionPosition: (lastInSession?.m ?? -1) + 1,
     title: data.title,
     year: data.year,
     camera: data.camera,
     lens: data.lens,
   });
-  revalidatePath("/");
-  revalidatePath("/admin");
+  refreshSite();
   return { ok: true };
 }
 
@@ -91,15 +113,16 @@ const layoutSchema = z.array(
     title: short,
     year: z.string().trim().max(20),
     alt: z.string().trim().max(500),
+    sessionId: uuid.nullable(),
   }),
 ).max(2000);
 
-/** Saves order (array order), placement and captions of all photos. */
+/** Saves order (array order), placement, captions and session links of all photos. */
 export async function saveLayout(input: z.input<typeof layoutSchema>) {
   await requireAdmin();
   const items = layoutSchema.parse(input);
   if (items.filter((i) => i.placement === "hero").length > HERO_SLOTS) {
-    return { error: `Nagłówek mieści maksymalnie ${HERO_SLOTS} zdjęć.` };
+    return { error: `Na starcie mieści się ${HERO_SLOTS} zdjęć.` };
   }
   const d = db();
   const counters = { hero: 0, gallery: 0, hidden: 0 };
@@ -112,12 +135,17 @@ export async function saveLayout(input: z.input<typeof layoutSchema>) {
         title: i.title,
         year: i.year,
         alt: i.alt,
+        sessionId: i.sessionId,
+        // A photo that joins a session goes to its end; one that stays keeps its place.
+        sessionPosition: i.sessionId
+          ? sql`case when ${photos.sessionId} is not distinct from ${i.sessionId}::uuid then ${photos.sessionPosition}
+              else (select coalesce(max(p.session_position), -1) + 1 from photos p where p.session_id = ${i.sessionId}::uuid) end`
+          : 0,
       })
       .where(eq(photos.id, i.id)),
   );
   if (updates.length) await d.batch(updates as [(typeof updates)[0], ...typeof updates]);
-  revalidatePath("/");
-  revalidatePath("/admin");
+  refreshSite();
   return { ok: true };
 }
 
@@ -129,8 +157,77 @@ export async function deletePhoto(id: string) {
   if (!p) return { ok: true };
   await deleteObjects(p.widths.map((w) => photoKey(p.id, w, p.ext)));
   await d.delete(photos).where(eq(photos.id, pid));
-  revalidatePath("/");
-  revalidatePath("/admin");
+  refreshSite();
+  return { ok: true };
+}
+
+const NO_TITLE = "Podaj tytuł sesji.";
+
+/** Creates an empty session. Its address comes from the title and never changes. */
+export async function createSession(input: string) {
+  await requireAdmin();
+  const title = short.parse(input);
+  if (!title) return { error: NO_TITLE };
+  const d = db();
+  const base = slugify(title);
+  const rows = await d.select({ slug: sessions.slug, position: sessions.position }).from(sessions);
+  const taken = new Set(rows.map((r) => r.slug));
+  let slug = base;
+  for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
+  const [row] = await d
+    .insert(sessions)
+    .values({ slug, title, position: Math.max(-1, ...rows.map((r) => r.position)) + 1 })
+    .returning({ id: sessions.id, title: sessions.title });
+  refreshSite();
+  return { session: row };
+}
+
+const sessionsSchema = z
+  .array(
+    z.object({
+      id: uuid,
+      title: short,
+      year: z.string().trim().max(20),
+      description: z.string().trim().max(2000),
+      photoIds: z.array(uuid).max(500),
+    }),
+  )
+  .min(1)
+  .max(500);
+
+/** Saves order (array order), texts and photos of the sessions. */
+export async function saveSessions(input: z.input<typeof sessionsSchema>) {
+  await requireAdmin();
+  const items = sessionsSchema.parse(input);
+  if (items.some((s) => !s.title)) return { error: NO_TITLE };
+  const d = db();
+  const updates = items.flatMap((s, position) => [
+    d
+      .update(sessions)
+      .set({ title: s.title, year: s.year, description: s.description, position })
+      .where(eq(sessions.id, s.id)),
+    // Photos taken out of the session.
+    d
+      .update(photos)
+      .set({ sessionId: null, sessionPosition: 0 })
+      .where(and(eq(photos.sessionId, s.id), s.photoIds.length ? notInArray(photos.id, s.photoIds) : undefined)),
+    ...s.photoIds.map((id, k) =>
+      d
+        .update(photos)
+        .set({ sessionPosition: k })
+        .where(and(eq(photos.id, id), eq(photos.sessionId, s.id))),
+    ),
+  ]);
+  await d.batch(updates as unknown as [(typeof updates)[0], ...typeof updates]);
+  refreshSite();
+  return { ok: true };
+}
+
+/** Deletes the session only; its photos stay. */
+export async function deleteSession(id: string) {
+  await requireAdmin();
+  await db().delete(sessions).where(eq(sessions.id, uuid.parse(id)));
+  refreshSite();
   return { ok: true };
 }
 
@@ -154,6 +251,6 @@ export async function saveSettings(_prev: SettingsState, form: FormData): Promis
     .insert(settings)
     .values(Object.entries(parsed.data).map(([key, value]) => ({ key, value })))
     .onConflictDoUpdate({ target: settings.key, set: { value: sql`excluded.value` } });
-  revalidatePath("/");
+  refreshSite();
   return { ok: true };
 }

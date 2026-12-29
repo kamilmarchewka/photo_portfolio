@@ -1,8 +1,8 @@
 import Portfolio from "@/components/Portfolio";
-import { getPublishedPhotos, getSiteSettings } from "@/lib/content";
+import { getSiteContent, getSiteSettings } from "@/lib/content";
 
-// Static page; the admin panel refreshes it with revalidatePath("/") after each change.
+// Static page; the admin panel refreshes it (see refreshSite in admin/actions.ts) after each change.
 export default async function Home() {
-  const [settings, { hero, gallery }] = await Promise.all([getSiteSettings(), getPublishedPhotos()]);
-  return <Portfolio settings={settings} hero={hero} gallery={gallery} />;
+  const [settings, content] = await Promise.all([getSiteSettings(), getSiteContent()]);
+  return <Portfolio settings={settings} {...content} initialSlug={null} />;
 }
